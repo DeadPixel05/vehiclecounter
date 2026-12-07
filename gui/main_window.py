@@ -4,24 +4,42 @@ from __future__ import annotations
 import os
 from typing import Dict, List, Optional
 
+import tempfile
+
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QColor, QImage, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QGroupBox, QHBoxLayout,
-                             QHeaderView, QLabel, QListWidget, QMainWindow, QMenu, QMessageBox,
-                             QPlainTextEdit, QProgressBar, QSizePolicy, QSplitter, QStyle,
-                             QTableWidget, QTableWidgetItem, QToolBar, QVBoxLayout, QWidget)
+                             QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox,
+                             QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter,
+                             QStyle, QTableWidget, QTableWidgetItem, QToolBar, QTreeWidget,
+                             QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from core.config import AppConfig
 from core.models import (LineConfig, MODE_LABELS, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_FAILED,
-                         STATUS_PAUSED, STATUS_PENDING, STATUS_PROCESSING, VIDEO_EXTENSIONS, VideoJob)
+                         STATUS_PAUSED, STATUS_PENDING, STATUS_PROCESSING, VIDEO_EXTENSIONS, VideoJob,
+                         copy_lines)
 from core.video_worker import BatchWorker, JobSpec
-from gui.roi_dialog import RoiDialog
+from gui.roi_dialog import RoiDialog, color_icon
 from gui.settings_dialog import SettingsDialog
 from utils.exporter import export_csv, export_xlsx
 from utils.video_meta import format_duration, probe_video, read_first_frame
 
 COL_FILE, COL_DUR, COL_RES, COL_LINE, COL_STATUS, COL_PROGRESS, COL_TOTAL = range(7)
-HEADERS = ["File", "Duration", "Resolution", "Line", "Status", "Progress", "Total"]
+HEADERS = ["File", "Duration", "Resolution", "Lines", "Status", "Progress", "Crossings"]
+EV_TIME, EV_LINE, EV_DIR, EV_CLASS, EV_TRACK, EV_SNAP = range(6)
+EV_HEADERS = ["Time", "Line", "Direction", "Class", "Track ID", "Snapshot"]
+
+
+def folder_writable(path: str) -> bool:
+    if not path:
+        return False
+    try:
+        os.makedirs(path, exist_ok=True)
+        with tempfile.TemporaryFile(dir=path):
+            pass
+        return True
+    except OSError:
+        return False
 STATUS_COLORS = {
     STATUS_PENDING: "#9ca3af", STATUS_PROCESSING: "#60a5fa", STATUS_PAUSED: "#facc15",
     STATUS_COMPLETED: "#34d399", STATUS_FAILED: "#f87171", STATUS_CANCELLED: "#fb923c",
@@ -40,7 +58,7 @@ class VideoView(QLabel):
         self.setMinimumSize(480, 270)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._img: Optional[QImage] = None
-        self.show_message("Add videos, draw a counting line, then Start Batch")
+        self.show_message("Add videos, draw counting lines, then Start Batch")
 
     def show_message(self, text: str):
         self._img = None
@@ -99,8 +117,8 @@ class MainWindow(QMainWindow):
         self.act_add = act("Add Videos", sp.SP_DialogOpenButton, self.add_videos_dialog, "Ctrl+O")
         self.act_settings = act("Settings", sp.SP_FileDialogDetailedView, self.open_settings, "Ctrl+,",
                                 "Model, target classes, thresholds")
-        self.act_line = act("Set Line", sp.SP_ArrowRight, self.set_line_for_selected, "Ctrl+L",
-                            "Draw the counting line for the selected video")
+        self.act_line = act("Set Lines", sp.SP_ArrowRight, self.set_line_for_selected, "Ctrl+L",
+                            "Draw the counting lines for the selected video")
         self.act_start = act("Start Batch", sp.SP_MediaPlay, self.start_batch, "F5")
         self.act_pause = act("Pause", sp.SP_MediaPause, self.toggle_pause, "F6")
         self.act_stop = act("Stop", sp.SP_MediaStop, self.stop_batch, "Shift+F5")
@@ -169,33 +187,62 @@ class MainWindow(QMainWindow):
         self.current_label.setWordWrap(True)
         self.total_label = QLabel("0")
         self.total_label.setObjectName("bigTotal")
-        self.dir_label = QLabel("A: 0    B: 0")
-        self.tally = QTableWidget(0, 4)
-        self.tally.setHorizontalHeaderLabels(["Class", "Dir A", "Dir B", "Total"])
-        self.tally.verticalHeader().setVisible(False)
-        self.tally.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tally.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.total_label.setToolTip("Total crossings on all lines")
+        self.tally = QTreeWidget()
+        self.tally.setColumnCount(4)
+        self.tally.setHeaderLabels(["Line / class", "Dir A", "Dir B", "Total"])
+        self.tally.setRootIsDecorated(True)
+        self.tally.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3):
+            self.tally.header().setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         self.tally.setMinimumHeight(150)
         tl.addWidget(self.current_label)
         tl.addWidget(self.total_label)
-        tl.addWidget(self.dir_label)
         tl.addWidget(self.tally)
 
-        ev_box = QGroupBox("Crossing events")
+        ev_box = QGroupBox("Crossing events (double-click to open snapshot)")
         el = QVBoxLayout(ev_box)
-        self.events_list = QListWidget()
-        el.addWidget(self.events_list)
+        self.events_table = QTableWidget(0, len(EV_HEADERS))
+        self.events_table.setHorizontalHeaderLabels(EV_HEADERS)
+        self.events_table.verticalHeader().setVisible(False)
+        self.events_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.events_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.events_table.setAlternatingRowColors(True)
+        eh = self.events_table.horizontalHeader()
+        for c in range(len(EV_HEADERS) - 1):
+            eh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        eh.setSectionResizeMode(EV_SNAP, QHeaderView.ResizeMode.Stretch)
+        self.events_table.cellDoubleClicked.connect(self._open_event_snapshot)
+        el.addWidget(self.events_table)
 
         opt_box = QGroupBox("Processing")
         ol = QVBoxLayout(opt_box)
         self.headless_cb = QCheckBox("Headless / fast mode (no live preview)")
         self.headless_cb.setChecked(self.cfg.headless)
         self.headless_cb.toggled.connect(self._toggle_headless)
+        self.snap_cb = QCheckBox("Save vehicle snapshots")
+        self.snap_cb.setChecked(self.cfg.snapshots_enabled)
+        self.snap_cb.toggled.connect(self._toggle_snapshots)
+        snap_row = QHBoxLayout()
+        self.snap_dir_btn = QPushButton("Snapshot folder…")
+        self.snap_dir_btn.clicked.connect(self.choose_snapshot_dir)
+        self.snap_open_btn = QPushButton("Open")
+        self.snap_open_btn.clicked.connect(self.open_snapshot_dir)
+        snap_row.addWidget(self.snap_dir_btn)
+        snap_row.addWidget(self.snap_open_btn)
+        snap_row.addStretch()
+        self.snap_dir_label = QLabel()
+        self.snap_dir_label.setObjectName("muted")
+        self.snap_dir_label.setWordWrap(True)
         self.model_label = QLabel()
         self.model_label.setObjectName("muted")
         self.model_label.setWordWrap(True)
         ol.addWidget(self.headless_cb)
+        ol.addWidget(self.snap_cb)
+        ol.addLayout(snap_row)
+        ol.addWidget(self.snap_dir_label)
         ol.addWidget(self.model_label)
+        self._update_snapshot_label()
 
         log_box = QGroupBox("Log")
         lgl = QVBoxLayout(log_box)
@@ -229,6 +276,8 @@ class MainWindow(QMainWindow):
         sb = self.statusBar()
         self.device_label = QLabel("Device: detecting…")
         self.fps_label = QLabel("")
+        self.snap_count_label = QLabel("")
+        sb.addPermanentWidget(self.snap_count_label)
         sb.addPermanentWidget(self.fps_label)
         sb.addPermanentWidget(self.device_label)
 
@@ -247,6 +296,47 @@ class MainWindow(QMainWindow):
             f"conf {self.cfg.conf:.2f} · IoU {self.cfg.iou:.2f} · "
             f"{self.cfg.tracker.replace('.yaml', '')} · imgsz {self.cfg.imgsz}")
 
+    def _update_snapshot_label(self):
+        d = self.cfg.snapshot_dir
+        if not self.cfg.snapshots_enabled:
+            self.snap_dir_label.setText("Snapshots off")
+        else:
+            self.snap_dir_label.setText(f"→ {d}" if d else "⚠ No snapshot folder chosen yet")
+        self.snap_dir_label.setToolTip(d)
+        self.snap_open_btn.setEnabled(bool(d) and os.path.isdir(d))
+
+    def choose_snapshot_dir(self) -> bool:
+        start = self.cfg.snapshot_dir or self.cfg.last_video_dir or os.path.expanduser("~")
+        d = QFileDialog.getExistingDirectory(self, "Folder for vehicle snapshots", start)
+        if not d:
+            return False
+        if not folder_writable(d):
+            QMessageBox.warning(self, "Folder not writable", f"Cannot write to:\n{d}")
+            return False
+        self.cfg.snapshot_dir = os.path.normpath(d)
+        self._save_cfg()
+        self._update_snapshot_label()
+        self.log(f"Snapshot folder: {self.cfg.snapshot_dir}")
+        return True
+
+    def open_snapshot_dir(self):
+        d = self.cfg.snapshot_dir
+        if d and os.path.isdir(d):
+            os.startfile(d)
+
+    def _toggle_snapshots(self, on: bool):
+        self.cfg.snapshots_enabled = on
+        self._save_cfg()
+        self._update_snapshot_label()
+
+    def _open_event_snapshot(self, row: int, _col: int):
+        it = self.events_table.item(row, EV_SNAP)
+        path = it.data(Qt.ItemDataRole.UserRole) if it else ""
+        if path and os.path.isfile(path):
+            os.startfile(path)
+        elif path:
+            self.statusBar().showMessage(f"Snapshot not found (yet): {path}", 4000)
+
     @property
     def running(self) -> bool:
         return self.worker is not None and self.worker.isRunning()
@@ -256,6 +346,8 @@ class MainWindow(QMainWindow):
         has_jobs = bool(self.jobs)
         for a in (self.act_add, self.act_settings, self.act_line, self.act_remove, self.act_clear):
             a.setEnabled(not run)
+        self.snap_cb.setEnabled(not run)
+        self.snap_dir_btn.setEnabled(not run)
         self.act_line.setEnabled(not run and has_jobs)
         self.act_start.setEnabled(not run and any(j.status in RUNNABLE for j in self.jobs.values()))
         self.act_pause.setEnabled(run)
@@ -282,15 +374,24 @@ class MainWindow(QMainWindow):
         return [j for j in (self._job_at_row(r) for r in rows) if j]
 
     @staticmethod
-    def _line_text(line: Optional[LineConfig]) -> str:
-        return MODE_LABELS.get(line.mode, line.mode) if line else "⚠ Not set"
+    def _line_text(lines: List[LineConfig]) -> str:
+        if not lines:
+            return "⚠ Not set"
+        return "1 line" if len(lines) == 1 else f"{len(lines)} lines"
+
+    @staticmethod
+    def _line_tip(lines: List[LineConfig]) -> str:
+        return "\n".join(f"{ln.name}: {MODE_LABELS.get(ln.mode, ln.mode)} "
+                         f"(A = {ln.label_a}, B = {ln.label_b})" for ln in lines)
 
     def _refresh_row(self, job: VideoJob):
         r = self._row_of(job.job_id)
         if r < 0:
             return
-        self.table.item(r, COL_LINE).setText(self._line_text(job.line))
-        self.table.item(r, COL_LINE).setForeground(QColor("#e5e7eb" if job.line else "#facc15"))
+        li = self.table.item(r, COL_LINE)
+        li.setText(self._line_text(job.lines))
+        li.setToolTip(self._line_tip(job.lines))
+        li.setForeground(QColor("#e5e7eb" if job.lines else "#facc15"))
         st = self.table.item(r, COL_STATUS)
         st.setText(job.status)
         st.setForeground(QColor(STATUS_COLORS.get(job.status, "#e5e7eb")))
@@ -312,7 +413,7 @@ class MainWindow(QMainWindow):
 
     def add_videos(self, paths: List[str]):
         existing = {os.path.normcase(os.path.abspath(j.path)) for j in self.jobs.values()}
-        default_line = self.cfg.default_line_cfg
+        default_lines = self.cfg.default_lines_cfg
         added = 0
         for p in paths:
             key = os.path.normcase(os.path.abspath(p))
@@ -322,8 +423,7 @@ class MainWindow(QMainWindow):
             meta = probe_video(p)
             jid = self._next_id
             self._next_id += 1
-            job = VideoJob(path=p, job_id=jid, meta=meta,
-                           line=default_line.copy() if default_line else None)
+            job = VideoJob(path=p, job_id=jid, meta=meta, lines=copy_lines(default_lines))
             if not meta.readable:
                 job.status = STATUS_FAILED
                 job.error = meta.error
@@ -384,7 +484,7 @@ class MainWindow(QMainWindow):
         if self.running or not self._selected_jobs():
             return
         menu = QMenu(self)
-        menu.addAction("Set counting line…", self.set_line_for_selected)
+        menu.addAction("Set counting lines…", self.set_line_for_selected)
         menu.addAction("Reset to Pending", self._reset_selected)
         menu.addSeparator()
         menu.addAction("Remove", self.remove_selected)
@@ -434,18 +534,20 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Read error", f"Could not read a frame from {job.name}.")
             return
         others = [j for j in self.jobs.values() if j.status != STATUS_PROCESSING]
-        dlg = RoiDialog(frame, job.line, job.name, len(others), self)
-        if not dlg.exec() or dlg.line is None:
+        start_lines = job.lines or self.cfg.default_lines_cfg
+        dlg = RoiDialog(frame, start_lines, job.name, len(others), self)
+        if not dlg.exec() or not dlg.lines:
             return
-        line = dlg.line
+        lines = dlg.lines
         targets = others if dlg.apply_to_all else ([j for j in sel if j.meta.readable] or [job])
         for j in targets:
-            j.line = line.copy()
+            j.lines = copy_lines(lines)
             self._refresh_row(j)
         if dlg.as_default:
-            self.cfg.default_line = line.to_dict()
+            self.cfg.default_lines = [ln.to_dict() for ln in lines]
             self._save_cfg()
-        self.log(f"Counting line ({MODE_LABELS[line.mode]}) set for {len(targets)} video(s).")
+        self.log(f"{len(lines)} counting line(s) [{', '.join(ln.name for ln in lines)}] "
+                 f"set for {len(targets)} video(s).")
 
     # ========================================================== batch run
     def start_batch(self):
@@ -460,20 +562,27 @@ class MainWindow(QMainWindow):
         if not runnable:
             QMessageBox.information(self, "Nothing to do", "No pending videos in the queue.")
             return
-        missing = [j for _, j in runnable if j.line is None]
+        missing = [j for _, j in runnable if not j.lines]
         if missing:
             names = "\n".join(f"• {j.name}" for j in missing[:10])
             more = f"\n… and {len(missing) - 10} more" if len(missing) > 10 else ""
             if len(missing) == len(runnable):
-                QMessageBox.warning(self, "Counting line required",
-                                    f"Draw a counting line before starting (Set Line).\n\n{names}{more}")
+                QMessageBox.warning(self, "Counting lines required",
+                                    f"Draw counting lines before starting (Set Lines).\n\n{names}{more}")
                 return
             ans = QMessageBox.question(
-                self, "Counting line missing",
-                f"These videos have no counting line and will be skipped:\n\n{names}{more}\n\nContinue?")
+                self, "Counting lines missing",
+                f"These videos have no counting lines and will be skipped:\n\n{names}{more}\n\nContinue?")
             if ans != QMessageBox.StandardButton.Yes:
                 return
-            runnable = [(jid, j) for jid, j in runnable if j.line is not None]
+            runnable = [(jid, j) for jid, j in runnable if j.lines]
+
+        if self.cfg.snapshots_enabled and not folder_writable(self.cfg.snapshot_dir):
+            QMessageBox.information(self, "Snapshot folder",
+                                    "Choose the folder where vehicle snapshots will be saved\n"
+                                    "(or untick \"Save vehicle snapshots\").")
+            if not self.choose_snapshot_dir():
+                return
 
         # Order jobs by their current table position.
         runnable.sort(key=lambda t: self._row_of(t[0]))
@@ -481,10 +590,12 @@ class MainWindow(QMainWindow):
         for jid, j in runnable:
             j.status, j.progress, j.total, j.error, j.result, j.events = STATUS_PENDING, 0, 0, "", None, []
             self._refresh_row(j)
-            specs.append(JobSpec(jid, j.path, j.name, j.line, j.meta.fps, j.meta.frame_count))
+            specs.append(JobSpec(jid, j.path, j.name, j.lines, j.meta.fps, j.meta.frame_count))
 
         settings = self.cfg.snapshot()
         settings["headless"] = self.headless_cb.isChecked()
+        settings["snapshots_enabled"] = self.snap_cb.isChecked()
+        self.snap_count_label.setText("")
         self.worker = BatchWorker(specs, settings, self)
         w = self.worker
         # Signals emitted in the worker thread are queued onto this (GUI) thread.
@@ -494,6 +605,7 @@ class MainWindow(QMainWindow):
         w.frame_ready.connect(self.view.set_image)
         w.counts_updated.connect(self._on_counts)
         w.crossing_event.connect(self._on_event)
+        w.snapshot_saved.connect(self._on_snapshots)
         w.job_finished.connect(self._on_job_finished)
         w.job_cancelled.connect(self._on_job_cancelled)
         w.job_failed.connect(self._on_job_failed)
@@ -546,8 +658,8 @@ class MainWindow(QMainWindow):
             return
         job.status = STATUS_PROCESSING
         self._refresh_row(job)
-        self.events_list.clear()
-        self._show_counts(job.name, {}, job.line.mode if job.line else "")
+        self.events_table.setRowCount(0)
+        self._show_counts(job.name, [ln.to_dict() for ln in job.lines], {})
         r = self._row_of(jid)
         if r >= 0:
             self.table.scrollToItem(self.table.item(r, COL_FILE))
@@ -565,16 +677,37 @@ class MainWindow(QMainWindow):
         job = self.jobs.get(jid)
         if not job:
             return
-        job.total = sum(v.get("A", 0) + v.get("B", 0) for v in counts.values())
+        job.total = sum(v.get("A", 0) + v.get("B", 0)
+                        for per_line in counts.values() for v in per_line.values())
         self.table.item(self._row_of(jid), COL_TOTAL).setText(str(job.total))
-        self._show_counts(job.name, counts, job.line.mode if job.line else "")
+        self._show_counts(job.name, [ln.to_dict() for ln in job.lines], counts)
 
-    def _on_event(self, jid: int, ev: dict):
-        arrow = "→ A" if ev["direction"] == "A" else "→ B"
-        self.events_list.insertItem(0, f"{ev['timestamp_hms']}  #{ev['track_id']:<5} "
-                                       f"{ev['class_name']:<12} {arrow}  (frame {ev['frame']})")
-        while self.events_list.count() > MAX_EVENT_ITEMS:
-            self.events_list.takeItem(self.events_list.count() - 1)
+    def _on_snapshots(self, jid: int, n: int):
+        self.snap_count_label.setText(f"Snapshots: {n}")
+
+    def _on_event(self, jid: int, ev: dict, colors: Optional[Dict[int, str]] = None):
+        if colors is None:
+            job = self.jobs.get(jid)
+            colors = {ln.line_id: ln.color for ln in job.lines} if job else {}
+        t = self.events_table
+        t.insertRow(0)
+        snap = ev.get("snapshot", "") or ""
+        values = (ev.get("timestamp_hms", ""), ev.get("line_name", ""),
+                  f"{ev.get('direction_label', '')} ({ev.get('direction', '')})",
+                  ev.get("class_name", ""), str(ev.get("track_id", "")),
+                  os.path.basename(snap) if snap else "—")
+        for c, v in enumerate(values):
+            it = QTableWidgetItem(v)
+            if c == EV_LINE and ev.get("line_id") in colors:
+                it.setIcon(color_icon(colors[ev["line_id"]]))
+            if c == EV_SNAP:
+                it.setData(Qt.ItemDataRole.UserRole, snap)
+                it.setToolTip(snap)
+            if c == EV_TIME:
+                it.setToolTip(f"frame {ev.get('frame', '')}")
+            t.setItem(0, c, it)
+        if t.rowCount() > MAX_EVENT_ITEMS:
+            t.setRowCount(MAX_EVENT_ITEMS)
 
     def _finish_job(self, jid: int, result: dict, events: list, status: str):
         job = self.jobs.get(jid)
@@ -617,22 +750,49 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     # ------------------------------------------------------- tally view
-    def _show_counts(self, name: str, counts: dict, mode: str):
-        self.current_label.setText(f"{name}  ·  {MODE_LABELS.get(mode, '')}")
-        ta = sum(v.get("A", 0) for v in counts.values())
-        tb = sum(v.get("B", 0) for v in counts.values())
-        self.total_label.setText(str(ta + tb))
-        self.dir_label.setText(f"Direction A: {ta}     Direction B: {tb}")
-        self.tally.setRowCount(0)
-        for cname in sorted(counts):
-            a, b = counts[cname].get("A", 0), counts[cname].get("B", 0)
-            r = self.tally.rowCount()
-            self.tally.insertRow(r)
-            for c, v in enumerate((cname, a, b, a + b)):
-                it = QTableWidgetItem(str(v))
-                if c:
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.tally.setItem(r, c, it)
+    def _show_counts(self, name: str, lines: List[dict], counts: dict):
+        """Render per-line tallies. ``lines``: dicts with line_id/name/color/labels/mode;
+        ``counts``: {line_id: {class: {"A": n, "B": n}}}."""
+        self.current_label.setText(f"{name}  ·  {len(lines)} line(s)")
+        expanded = {self.tally.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole)
+                    for i in range(self.tally.topLevelItemCount())
+                    if self.tally.topLevelItem(i).isExpanded()}
+        self.tally.clear()
+        grand = 0
+        center = Qt.AlignmentFlag.AlignCenter
+        for ln in lines:
+            lid = ln.get("line_id")
+            per = counts.get(lid, {}) or {}
+            a = sum(v.get("A", 0) for v in per.values())
+            b = sum(v.get("B", 0) for v in per.values())
+            grand += a + b
+            mode = ln.get("mode", "")
+            la, lb = ln.get("label_a", "A"), ln.get("label_b", "B")
+            top = QTreeWidgetItem([ln.get("name", f"Line {lid}"), f"{la}: {a}", f"{lb}: {b}",
+                                   str(a + b)])
+            top.setData(0, Qt.ItemDataRole.UserRole, lid)
+            top.setIcon(0, color_icon(ln.get("color", "#22d3ee")))
+            top.setToolTip(0, MODE_LABELS.get(mode, mode))
+            dim = QColor("#6b7280")
+            if mode == "B_ONLY":
+                top.setForeground(1, dim)
+            if mode == "A_ONLY":
+                top.setForeground(2, dim)
+            for c in (1, 2, 3):
+                top.setTextAlignment(c, center)
+            f = top.font(0)
+            f.setBold(True)
+            for c in range(4):
+                top.setFont(c, f)
+            for cname in sorted(per):
+                ca, cb = per[cname].get("A", 0), per[cname].get("B", 0)
+                ch = QTreeWidgetItem([cname, str(ca), str(cb), str(ca + cb)])
+                for c in (1, 2, 3):
+                    ch.setTextAlignment(c, center)
+                top.addChild(ch)
+            self.tally.addTopLevelItem(top)
+            top.setExpanded(lid in expanded or not expanded)
+        self.total_label.setText(str(grand))
 
     def _on_selection(self):
         """When idle, show the selected job's stored results in the tally panel."""
@@ -641,10 +801,16 @@ class MainWindow(QMainWindow):
         sel = self._selected_jobs()
         if len(sel) == 1 and sel[0].result:
             j = sel[0]
-            self._show_counts(j.name, j.result.get("counts", {}), j.line.mode if j.line else "")
-            self.events_list.clear()
+            lines = j.result.get("lines", [])
+            self._show_counts(j.name, lines, j.result.get("counts", {}))
+            colors = {ln.get("line_id"): ln.get("color", "#22d3ee") for ln in lines}
+            self.events_table.setRowCount(0)
+            self.events_table.setUpdatesEnabled(False)
             for ev in j.events[-MAX_EVENT_ITEMS:]:
-                self._on_event(j.job_id, ev)  # inserts at top -> newest first
+                self._on_event(j.job_id, ev, colors)  # inserts at top -> newest first
+            self.events_table.setUpdatesEnabled(True)
+            n = j.result.get("snapshots_saved", 0)
+            self.snap_count_label.setText(f"Snapshots: {n}" if j.result.get("snapshot_dir") else "")
 
     # ============================================================= export
     def _export_results(self):

@@ -68,7 +68,7 @@ def test_segments_intersect_collinear_and_endpoint():
 
 def _counter(mode):
     line = LineConfig(0.0, 0.5, 1.0, 0.5, mode)  # horizontal, middle of 100x100
-    return LineCounter(line, 100, 100, {0: "car", 1: "truck"}, fps=10, cooldown_frames=3)
+    return LineCounter([line], 100, 100, {0: "car", 1: "truck"}, fps=10, cooldown_frames=3)
 
 
 def _box(cx, bottom):
@@ -81,7 +81,7 @@ def test_counter_counts_once_with_jitter():
     for f, y in enumerate(ys):
         c.update(f, [Detection(1, 0, 0.9, _box(50, y))])
     # Back-and-forth inside the cooldown window must not add a B count.
-    assert c.counts_dict() == {"car": {"A": 1, "B": 0}}
+    assert c.counts_dict() == {1: {"car": {"A": 1, "B": 0}}}
 
 
 def test_counter_direction_filter():
@@ -106,7 +106,7 @@ def test_counter_class_majority_vote():
     seq = [(40, 0), (42, 1), (44, 1), (60, 1)]
     for f, (y, cls) in enumerate(seq):
         c.update(f, [Detection(7, cls, 0.9, _box(50, y))])
-    assert c.counts_dict() == {"truck": {"A": 1, "B": 0}}
+    assert c.counts_dict() == {1: {"truck": {"A": 1, "B": 0}}}
 
 
 def test_long_gap_resets_history():

@@ -5,9 +5,9 @@ import os
 from typing import Dict, Optional
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                              QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                             QListWidgetItem, QMessageBox, QPushButton, QSlider, QVBoxLayout,
+                             QListWidgetItem, QMessageBox, QPushButton, QSlider, QSpinBox, QVBoxLayout,
                              QWidget)
 
 from core.config import AppConfig, DEFAULT_MODELS, DEFAULT_VEHICLE_CLASSES, VEHICLE_KEYWORDS
@@ -166,6 +166,37 @@ class SettingsDialog(QDialog):
         fl2.addRow("Crossing point:", self.anchor_combo)
         root.addWidget(g_thr)
 
+        # -------------------------------------------------------- snapshots
+        g_snap = QGroupBox("Vehicle snapshots")
+        fl3 = QFormLayout(g_snap)
+        self.pad_spin = QSpinBox()
+        self.pad_spin.setRange(0, 100)
+        self.pad_spin.setSuffix(" px")
+        self.pad_spin.setValue(int(cfg.snapshot_padding))
+        fl3.addRow("Padding around box:", self.pad_spin)
+        self.quality_spin = QSpinBox()
+        self.quality_spin.setRange(50, 100)
+        self.quality_spin.setValue(int(cfg.snapshot_quality))
+        fl3.addRow("JPEG quality:", self.quality_spin)
+        self.unique_cb = QCheckBox("Also save one snapshot per unique vehicle (veh_…)")
+        self.unique_cb.setChecked(bool(cfg.snapshot_unique))
+        fl3.addRow("", self.unique_cb)
+        self.minframes_spin = QSpinBox()
+        self.minframes_spin.setRange(1, 60)
+        self.minframes_spin.setSuffix(" frames")
+        self.minframes_spin.setValue(int(cfg.snapshot_min_frames))
+        self.minframes_spin.setToolTip("A track must be seen this many times before its "
+                                       "unique-vehicle snapshot is taken (filters flicker)")
+        self.unique_cb.toggled.connect(self.minframes_spin.setEnabled)
+        self.minframes_spin.setEnabled(self.unique_cb.isChecked())
+        fl3.addRow("Reliably tracked after:", self.minframes_spin)
+        hint = QLabel("A snapshot is also saved for every counted line crossing. "
+                      "The folder is chosen in the main window.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        fl3.addRow(hint)
+        root.addWidget(g_snap)
+
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
                               QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self._accept)
@@ -303,6 +334,10 @@ class SettingsDialog(QDialog):
         self.cfg.imgsz = int(self.imgsz_combo.currentData())
         self.cfg.device = self.device_combo.currentData()
         self.cfg.anchor = self.anchor_combo.currentData()
+        self.cfg.snapshot_padding = self.pad_spin.value()
+        self.cfg.snapshot_quality = self.quality_spin.value()
+        self.cfg.snapshot_unique = self.unique_cb.isChecked()
+        self.cfg.snapshot_min_frames = self.minframes_spin.value()
         try:
             self.cfg.save()
         except OSError as e:
